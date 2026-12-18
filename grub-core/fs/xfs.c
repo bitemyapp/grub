@@ -38,9 +38,14 @@ GRUB_MOD_LICENSE ("GPLv3+");
 
 /* Generous limit on the depth of the extent btree.  */
 #define XFS_BTREE_MAX_LEVEL	16
+/* Valid range of log2 of the filesystem block size (512 bytes to 64 KiB).  */
+#define XFS_MIN_BLOCKSIZE_LOG	GRUB_DISK_SECTOR_BITS
+#define XFS_MAX_BLOCKSIZE_LOG	16
 /* Valid range of log2 of the on-disk inode size (256 to 2048 bytes).  */
 #define XFS_DINODE_MIN_LOG	8
 #define XFS_DINODE_MAX_LOG	11
+/* Log2 of the largest size of an allocation group in bytes (1 TiB).  */
+#define XFS_MAX_AG_BYTES_LOG	40
 
 /* Superblock version field flags */
 #define XFS_SB_VERSION_NUMBITS		0x000f
@@ -308,9 +313,16 @@ static int grub_xfs_sb_valid(struct grub_xfs_data *data)
 {
   grub_dprintf("xfs", "Validating superblock\n");
   if (grub_strncmp ((char *) (data->sblock.magic), "XFSB", 4)
-      || data->sblock.log2_bsize < GRUB_DISK_SECTOR_BITS
+      || data->sblock.log2_bsize < XFS_MIN_BLOCKSIZE_LOG
+      || data->sblock.log2_bsize > XFS_MAX_BLOCKSIZE_LOG
+      || (grub_be_to_cpu32 (data->sblock.bsize)
+	  != (1U << data->sblock.log2_bsize))
       || data->sblock.log2_inode < XFS_DINODE_MIN_LOG
       || data->sblock.log2_inode > XFS_DINODE_MAX_LOG
+      || (data->sblock.log2_inode + data->sblock.log2_inop
+	  != data->sblock.log2_bsize)
+      || (data->sblock.log2_bsize + data->sblock.log2_agblk
+	  > XFS_MAX_AG_BYTES_LOG)
       || ((int) data->sblock.log2_bsize
 	  + (int) data->sblock.log2_dirblk) >= 27)
     {
