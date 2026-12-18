@@ -590,6 +590,35 @@ grub_xfs_get_inode_nextents (struct grub_xfs_inode *inode)
 	  grub_be_to_cpu32 (inode->nextents);
 }
 
+/*
+ * Compute the usable byte length of INODE's data fork.  When fork_offset is
+ * non-zero, it gives the offset of the attribute fork in 8-byte units from the
+ * end of the inode core and must leave room for the attribute fork.  Return 0
+ * if the fork offset is invalid.
+ */
+static int
+grub_xfs_data_fork_size (struct grub_xfs_data *data,
+			 struct grub_xfs_inode *inode,
+			 grub_size_t *fork_size)
+{
+  grub_size_t inode_size = grub_xfs_inode_size (data);
+  grub_size_t core_size = grub_xfs_inode_data (inode) - (char *) inode;
+  grub_size_t literal_size;
+
+  if (core_size > inode_size)
+    return 0;
+  literal_size = inode_size - core_size;
+  if (inode->fork_offset == 0)
+    *fork_size = literal_size;
+  else
+    {
+      if (inode->fork_offset >= (literal_size >> 3))
+	return 0;
+      *fork_size = (grub_size_t) inode->fork_offset << 3;
+    }
+  return 1;
+}
+
 /* Check that NREC keys, and the pointers behind them, fit before LIMIT.  */
 static int
 grub_xfs_btree_fits (const char *keys, grub_uint64_t nrec, int recoffset,
@@ -612,6 +641,14 @@ grub_xfs_read_block (grub_fshelp_node_t node, grub_disk_addr_t fileblock)
   grub_uint64_t ex, nrec;
   struct grub_xfs_extent *exts;
   grub_uint64_t ret = 0;
+  char *fork = grub_xfs_inode_data (&node->inode);
+  grub_size_t fork_size;
+
+  if (!grub_xfs_data_fork_size (node->data, &node->inode, &fork_size))
+    {
+      grub_error (GRUB_ERR_BAD_FS, "invalid XFS data fork");
+      return 0;
+    }
 
   if (node->inode.format == XFS_INODE_FORMAT_BTREE)
     {
@@ -619,25 +656,27 @@ grub_xfs_read_block (grub_fshelp_node_t node, grub_disk_addr_t fileblock)
       const char *keys;
       int recoffset;
       grub_uint16_t level;
+      const grub_size_t root_hdr =
+	__builtin_offsetof (struct grub_xfs_btree_root, keys);
+
+      if (fork_size < root_hdr)
+	{
+	  grub_error (GRUB_ERR_BAD_FS, "invalid number of XFS root keys");
+	  return 0;
+	}
 
       leaf = grub_malloc (node->data->bsize);
       if (leaf == 0)
         return 0;
 
-      root = (struct grub_xfs_btree_root *) grub_xfs_inode_data(&node->inode);
+      root = (struct grub_xfs_btree_root *) fork;
       nrec = grub_be_to_cpu16 (root->numrecs);
       keys = (char *) &root->keys[0];
-      if (node->inode.fork_offset)
-	recoffset = (node->inode.fork_offset - 1) / 2;
-      else
-	recoffset = (grub_xfs_inode_size(node->data)
-		     - ((char *) keys - (char *) &node->inode))
-				/ (2 * sizeof (grub_uint64_t));
+      recoffset = (fork_size - root_hdr) / (2 * sizeof (grub_uint64_t));
 
-      /* The root must stay inside the inode.  */
+      /* The root must stay inside the data fork.  */
       if (!grub_xfs_btree_fits (keys, nrec, recoffset,
-				(grub_addr_t) &node->inode
-				+ grub_xfs_inode_size (node->data)))
+				(grub_addr_t) fork + fork_size))
 	{
 	  grub_error (GRUB_ERR_BAD_FS, "invalid number of XFS root keys");
 	  grub_free (leaf);
@@ -716,18 +755,11 @@ grub_xfs_read_block (grub_fshelp_node_t node, grub_disk_addr_t fileblock)
     }
   else if (node->inode.format == XFS_INODE_FORMAT_EXT)
     {
-      grub_addr_t exts_end = 0;
-      grub_addr_t node_end = 0;
-
       nrec = grub_xfs_get_inode_nextents (&node->inode);
-      exts = (struct grub_xfs_extent *) grub_xfs_inode_data(&node->inode);
+      exts = (struct grub_xfs_extent *) fork;
 
-      /* The extents must stay inside this node.  */
-      if (grub_mul (sizeof (struct grub_xfs_extent), nrec, &exts_end) ||
-	  grub_add ((grub_addr_t) exts, exts_end, &exts_end) ||
-	  grub_add ((grub_addr_t) node, grub_xfs_fshelp_size (node->data),
-		    &node_end) ||
-	  exts_end > node_end)
+      /* The extents must stay inside the data fork.  */
+      if (nrec > fork_size / sizeof (struct grub_xfs_extent))
 	{
 	  grub_error (GRUB_ERR_BAD_FS, "invalid number of XFS extents");
 	  return 0;
@@ -797,12 +829,11 @@ grub_xfs_read_symlink (grub_fshelp_node_t node)
     {
     case XFS_INODE_FORMAT_INO:
       {
-	grub_size_t inode_size = grub_xfs_inode_size (node->data);
-	grub_size_t data_off = grub_xfs_inode_data (&node->inode)
-			       - (char *) &node->inode;
+	grub_size_t fork_size;
 
-	/* The target must lie inside the inode.  */
-	if (data_off > inode_size || (grub_size_t) size > inode_size - data_off)
+	/* The target must lie inside the data fork.  */
+	if (!grub_xfs_data_fork_size (node->data, &node->inode, &fork_size)
+	    || (grub_size_t) size > fork_size)
 	  {
 	    grub_error (GRUB_ERR_BAD_FS, "invalid symlink");
 	    return 0;
@@ -926,11 +957,31 @@ grub_xfs_iterate_dir (grub_fshelp_node_t dir,
     {
     case XFS_INODE_FORMAT_INO:
       {
-	struct grub_xfs_dir_header *head = (struct grub_xfs_dir_header *) grub_xfs_inode_data(&diro->inode);
-	struct grub_xfs_dir_entry *de = grub_xfs_inline_de(head);
-	int smallino = !head->largeino;
+	char *fork = grub_xfs_inode_data (&diro->inode);
+	grub_size_t fork_size;
+	grub_uint8_t *fork_end;
+	struct grub_xfs_dir_header *head;
+	struct grub_xfs_dir_entry *de;
+	int smallino;
 	int i;
 	grub_uint64_t parent;
+
+	/* The header must lie inside the data fork.  */
+	if (!grub_xfs_data_fork_size (diro->data, &diro->inode, &fork_size)
+	    || fork_size < sizeof (*head) - sizeof (grub_uint32_t))
+	  {
+	    grub_error (GRUB_ERR_BAD_FS, "invalid XFS inode");
+	    return 0;
+	  }
+	fork_end = (grub_uint8_t *) fork + fork_size;
+	head = (struct grub_xfs_dir_header *) fork;
+	smallino = !head->largeino;
+	de = grub_xfs_inline_de (head);
+	if ((grub_uint8_t *) de > fork_end)
+	  {
+	    grub_error (GRUB_ERR_BAD_FS, "invalid XFS inode");
+	    return 0;
+	  }
 
 	/* If small inode numbers are used to pack the direntry, the
 	   parent inode number is small too.  */
@@ -947,17 +998,23 @@ grub_xfs_iterate_dir (grub_fshelp_node_t dir,
 	  return 1;
 
 	for (i = 0; i < head->count &&
-	     (grub_uint8_t *) de < ((grub_uint8_t *) dir + grub_xfs_fshelp_size (dir->data)); i++)
+	     (grub_uint8_t *) de < fork_end; i++)
 	  {
 	    grub_uint64_t ino;
-	    grub_uint8_t *inopos = grub_xfs_inline_de_inopos(dir->data, de);
+	    grub_uint8_t *inopos;
+	    grub_size_t entry_len;
 	    grub_uint8_t c;
 
-	    if ((inopos + (smallino ? 4 : 8)) > (grub_uint8_t *) dir + grub_xfs_fshelp_size (dir->data))
+	    /* The entry and its inode number must lie inside the data fork.  */
+	    entry_len = sizeof (*de) - 1 + de->len
+			+ (dir->data->hasftype ? 1 : 0)
+			+ (smallino ? 4 : 8);
+	    if (entry_len > (grub_size_t) (fork_end - (grub_uint8_t *) de))
 	      {
 		grub_error (GRUB_ERR_BAD_FS, "invalid XFS inode");
 		return 0;
 	      }
+	    inopos = grub_xfs_inline_de_inopos (dir->data, de);
 
 
 	    /* inopos might be unaligned.  */
